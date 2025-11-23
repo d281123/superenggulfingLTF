@@ -1,0 +1,247 @@
+//+------------------------------------------------------------------+
+//| EA: Aggressive Engulfing M1+M5 - Pending Limit Only             |
+//| Features: MultiPending, Independent M1 & M5                     |
+//| SL+ & OCO Disabled                                               |
+//+------------------------------------------------------------------+
+#property strict
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+//---------------- INPUTS ----------------
+input double LotSize               = 0.01;
+input int    EMA_Period            = 20;
+input int    ExpireMinutes         = 20;
+input long   MagicNumber           = 123456;
+input bool   UseEMAFilter          = false;
+input bool   AllowMultiPending     = true;  // Allow multiple pending orders
+
+//---------------- GLOBALS ----------------
+MqlRates ratesM1[];
+MqlRates ratesM5[];
+double    emaM1[];
+double    emaM5[];
+int       emaHandleM1 = INVALID_HANDLE;
+int       emaHandleM5 = INVALID_HANDLE;
+datetime  lastSignalM1 = 0;
+datetime  lastSignalM5 = 0;
+
+//==================================================================
+// Helper: safe OrderSend wrapper
+//==================================================================
+bool SafeOrderSend(MqlTradeRequest &req, MqlTradeResult &res)
+{
+   ZeroMemory(res);
+   bool ok = OrderSend(req,res);
+   if(!ok)
+   {
+      PrintFormat("OrderSend FAILED action=%d symbol=%s type=%d price=%.5f ret=%d GetLastError=%d",
+                  req.action, req.symbol, req.type, req.price, (int)res.retcode, GetLastError());
+      return false;
+   }
+   else
+   {
+      PrintFormat("OrderSend OK action=%d symbol=%s type=%d price=%.5f order=%I64u ret=%d",
+                  req.action, req.symbol, req.type, req.price, res.order, (int)res.retcode);
+      return true;
+   }
+}
+
+//==================================================================
+// INIT
+//==================================================================
+int OnInit()
+{
+   ArraySetAsSeries(ratesM1,true);
+   ArraySetAsSeries(ratesM5,true);
+   ArraySetAsSeries(emaM1,true);
+   ArraySetAsSeries(emaM5,true);
+
+   emaHandleM1 = iMA(_Symbol,PERIOD_M1,EMA_Period,0,MODE_EMA,PRICE_CLOSE);
+   emaHandleM5 = iMA(_Symbol,PERIOD_M5,EMA_Period,0,MODE_EMA,PRICE_CLOSE);
+
+   if(emaHandleM1 == INVALID_HANDLE || emaHandleM5 == INVALID_HANDLE)
+   {
+      Print("EMA handle error");
+      return INIT_FAILED;
+   }
+
+   Print("EA Aggressive Engulfing M1+M5 (Pending Limit Only) loaded.");
+   return INIT_SUCCEEDED;
+}
+
+//==================================================================
+// DELETE EXPIRED PENDINGS
+//==================================================================
+void DeleteExpiredPendings()
+{
+   datetime now = TimeCurrent();
+   int total = OrdersTotal();
+   for(int i=total-1; i>=0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket==0) continue;
+      if(!OrderSelect(ticket)) continue;
+
+      long type = OrderGetInteger(ORDER_TYPE);
+      if(type!=ORDER_TYPE_BUY_LIMIT && type!=ORDER_TYPE_SELL_LIMIT) continue;
+      if(OrderGetString(ORDER_SYMBOL)!=_Symbol) continue;
+      if(OrderGetInteger(ORDER_MAGIC)!=MagicNumber) continue;
+
+      datetime exp = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
+      if(exp!=0 && now>exp)
+      {
+         MqlTradeRequest req; MqlTradeResult res;
+         ZeroMemory(req); ZeroMemory(res);
+         req.action = TRADE_ACTION_REMOVE;
+         req.order  = ticket;
+         SafeOrderSend(req,res);
+      }
+   }
+}
+
+//==================================================================
+// PLACE PENDING ORDER
+//==================================================================
+ulong PlacePending(bool isBuy,double entry,double sl,double tp)
+{
+   MqlTradeRequest req; MqlTradeResult res;
+   ZeroMemory(req); ZeroMemory(res);
+
+   req.action   = TRADE_ACTION_PENDING;
+   req.symbol   = _Symbol;
+   req.magic    = MagicNumber;
+   req.volume   = LotSize;
+   req.type     = isBuy ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
+   req.price    = entry;
+   req.sl       = sl;
+   req.tp       = tp;
+
+   if(ExpireMinutes>0)
+   {
+      req.type_time  = ORDER_TIME_SPECIFIED;
+      req.expiration = TimeCurrent() + ExpireMinutes*60;
+   }
+   else
+   {
+      req.type_time  = ORDER_TIME_GTC;
+      req.expiration = 0;
+   }
+
+   req.type_filling = ORDER_FILLING_RETURN;
+
+   if(SafeOrderSend(req,res))
+      return res.order;
+   return 0;
+}
+
+//==================================================================
+// CHECK ACTIVE PENDING
+//==================================================================
+bool HasActivePending()
+{
+   int total = OrdersTotal();
+   for(int i=0;i<total;i++)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket==0) continue;
+      if(!OrderSelect(ticket)) continue;
+
+      long type = OrderGetInteger(ORDER_TYPE);
+      if(type!=ORDER_TYPE_BUY_LIMIT && type!=ORDER_TYPE_SELL_LIMIT) continue;
+      if(OrderGetString(ORDER_SYMBOL)!=_Symbol) continue;
+      if(OrderGetInteger(ORDER_MAGIC)!=MagicNumber) continue;
+
+      return true;
+   }
+   return false;
+}
+
+//==================================================================
+// ONTICK LOGIC
+//==================================================================
+void OnTick()
+{
+   DeleteExpiredPendings();
+
+   int digits = (int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS);
+
+   // Copy M1 rates & EMA
+   if(CopyRates(_Symbol,PERIOD_M1,0,5,ratesM1)<3) return;
+   if(CopyBuffer(emaHandleM1,0,0,3,emaM1)<=0) return;
+
+   double r1M1_open  = ratesM1[1].open,  r1M1_close = ratesM1[1].close;
+   double r1M1_high  = ratesM1[1].high,  r1M1_low   = ratesM1[1].low;
+   double r2M1_open  = ratesM1[2].open,  r2M1_close = ratesM1[2].close;
+   double r2M1_high  = ratesM1[2].high,  r2M1_low   = ratesM1[2].low;
+
+   bool buyM1  = (r2M1_close < r2M1_open && r1M1_close > r2M1_high);
+   bool sellM1 = (r2M1_close > r2M1_open && r1M1_close < r2M1_low);
+
+   if(UseEMAFilter)
+   {
+      buyM1  &= (r1M1_close > emaM1[0]);
+      sellM1 &= (r1M1_close < emaM1[0]);
+   }
+
+   datetime t1M1 = ratesM1[1].time;
+   if(t1M1 != lastSignalM1)
+   {
+      lastSignalM1 = t1M1;
+
+      if(buyM1 && (AllowMultiPending || !HasActivePending()))
+      {
+         double entry = NormalizeDouble(r2M1_high, digits);
+         double sl    = NormalizeDouble(r2M1_low, digits);
+         double tp    = NormalizeDouble(entry + 1.5*(entry-sl), digits);
+         PlacePending(true, entry, sl, tp);
+      }
+
+      if(sellM1 && (AllowMultiPending || !HasActivePending()))
+      {
+         double entry = NormalizeDouble(r2M1_low, digits);
+         double sl    = NormalizeDouble(r2M1_high, digits);
+         double tp    = NormalizeDouble(entry - 1.5*(sl-entry), digits);
+         PlacePending(false, entry, sl, tp);
+      }
+   }
+
+   // Copy M5 rates & EMA
+   if(CopyRates(_Symbol,PERIOD_M5,0,5,ratesM5)<3) return;
+   if(CopyBuffer(emaHandleM5,0,0,3,emaM5)<=0) return;
+
+   double r1M5_open  = ratesM5[1].open,  r1M5_close = ratesM5[1].close;
+   double r1M5_high  = ratesM5[1].high,  r1M5_low   = ratesM5[1].low;
+   double r2M5_open  = ratesM5[2].open,  r2M5_close = ratesM5[2].close;
+   double r2M5_high  = ratesM5[2].high,  r2M5_low   = ratesM5[2].low;
+
+   bool buyM5  = (r2M5_close < r2M5_open && r1M5_close > r2M5_high);
+   bool sellM5 = (r2M5_close > r2M5_open && r1M5_close < r2M5_low);
+
+   if(UseEMAFilter)
+   {
+      buyM5  &= (r1M5_close > emaM5[0]);
+      sellM5 &= (r1M5_close < emaM5[0]);
+   }
+
+   datetime t1M5 = ratesM5[1].time;
+   if(t1M5 != lastSignalM5)
+   {
+      lastSignalM5 = t1M5;
+
+      if(buyM5 && (AllowMultiPending || !HasActivePending()))
+      {
+         double entry = NormalizeDouble(r2M5_high, digits);
+         double sl    = NormalizeDouble(r2M5_low, digits);
+         double tp    = NormalizeDouble(entry + 1.5*(entry-sl), digits);
+         PlacePending(true, entry, sl, tp);
+      }
+
+      if(sellM5 && (AllowMultiPending || !HasActivePending()))
+      {
+         double entry = NormalizeDouble(r2M5_low, digits);
+         double sl    = NormalizeDouble(r2M5_high, digits);
+         double tp    = NormalizeDouble(entry - 1.5*(sl-entry), digits);
+         PlacePending(false, entry, sl, tp);
+      }
+   }
+}
